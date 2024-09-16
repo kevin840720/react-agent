@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List
+from typing import Dict, Any, List
 
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -29,10 +29,10 @@ class MCPAdapter:
     """
 
     def __init__(self,
-                 servers:List[dict],
+                 servers:Dict[str,Any],
                  ):
-        if not servers:
-            raise ValueError("servers must be a non-empty list of MCP server specs")
+        if not servers or not isinstance(servers, dict):
+            raise ValueError("servers must be a non-empty dict of MCP server specs")
         self._servers = servers
         self.client = MultiServerMCPClient(servers)
 

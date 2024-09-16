@@ -4,6 +4,7 @@
 @Time    :  2025/09/09 07:27:38
 @Author  :  Kevin Wang
 @Desc    :  以 LangGraph 的 Node / Edge / State 邏輯，還原 SimpleEngine 的單步工具呼叫流程。
+\n+【注意】測試/範例檔，不參與註冊；請勿加入 ENGINE_REGISTRY 或在 app 路由中引用。
 """
 
 from __future__ import annotations
