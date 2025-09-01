@@ -1,0 +1,10 @@
+__pycache__
+.pytest_cache
+.venv
+*.pyc
+.git
+.gitignore
+Pipfile*
+node_modules
+.env
+
