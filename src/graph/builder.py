@@ -47,7 +47,27 @@ class ReActEngine:
         Args:
           opts: 建構選項，目前使用 `opts.model` 指定底層 LLM 模型 ID。
         """
-        self.model = opts.model
+        model_aliases = {
+            "react-gpt-4o": "gpt-4o",
+            "react-gpt-4.1": "gpt-4.1",
+        }
+
+        # 取得使用者指定的模型字串並去除前後空白
+        requested = (opts.model or "").strip()
+        if not requested:  # 未提供模型參數屬於使用錯誤
+            raise ValueError("model is required")
+
+        # 先嘗試以固定別名對應出實際模型 ID
+        resolved = model_aliases.get(requested)
+        # 若無固定別名，且以通用前綴 react- 開頭，則取其後綴作為實際模型 ID
+        if resolved is None and requested.startswith("react-"):
+            suffix = requested[len("react-"):]
+            if not suffix:  # 僅有前綴而無後綴屬於無效別名
+                raise ValueError("invalid model alias: 'react-' with empty target")
+            resolved = suffix
+
+        # 最終模型：有對應則用對應，否則回退到使用者原字串
+        self.model = resolved or requested
 
     def _build_tools(self,
                      tools:Optional[List[Dict[str,Any]]],
@@ -196,6 +216,7 @@ class ReActEngine:
     async def run(self,
                   messages: List[Dict[str, Any]],
                   tools: Optional[List[Dict[str, Any]]] = None,
+                  tool_choice: Optional[Any] = None,
                   ) -> Dict[str, Any]:
         """執行單次推理，回傳最終 JSON 結果。
 
@@ -205,6 +226,7 @@ class ReActEngine:
         Args:
           messages: OpenAI 相容的訊息序列。
           tools: 可選，OpenAI 相容工具規格（只用於產生 tool_calls）。
+          tool_choice: 可選，與 OpenAI 相容之工具選擇策略；目前僅接受並忽略。
 
         Returns:
           Dict[str, Any]: OpenAI 相容的 ChatCompletion 結果主體（簡化版）。
@@ -235,6 +257,8 @@ class ReActEngine:
     async def run_stream(self,
                          messages:List[Dict[str,Any]],
                          tools:Optional[List[Dict[str,Any]]]=None,
+                         tool_choice: Optional[Any] = None,
+                         timeout_s: Optional[int] = None,
                          ) -> AsyncGenerator[Dict[str,Any],None]:
         """以串流方式逐步輸出內容或 tool_calls。
 
@@ -245,6 +269,8 @@ class ReActEngine:
         Args:
           messages: OpenAI 相容的訊息序列。
           tools: 可選，OpenAI 相容工具規格（只用於產生 tool_calls）。
+          tool_choice: 可選，與 OpenAI 相容之工具選擇策略；目前僅接受並忽略。
+          timeout_s: 可選，最長串流秒數；目前僅接受並忽略（超時由上層控制）。
 
         Yields:
           Dict[str, Any]: OpenAI 相容的串流區塊（chunk）。
@@ -272,7 +298,7 @@ class ReActEngine:
         yield {"finish_reason": "stop"}
 
 
-def _chunk_text(text: str):
+def _chunk_text(text:str):
     """將文字切成小片段，便於 SSE 串流增量輸出。
 
     Args:

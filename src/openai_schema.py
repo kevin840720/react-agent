@@ -17,6 +17,14 @@ from pydantic import BaseModel, Field, field_validator
 
 Role = Literal["system", "user", "assistant", "tool"]
 
+class StreamOptions(BaseModel):
+    """OpenAI `stream_options` 相容模型（最小子集）。
+
+    參考：https://platform.openai.com/docs/api-reference/chat/streaming
+    當 `include_usage=True` 時，最後一個 chunk 可攜帶 `usage`，且 `choices` 可能為空。
+    """
+    include_usage: bool = False
+
 
 # ==================================== Chat Completion Request =====================================
 class ToolFunction(BaseModel):
@@ -88,7 +96,7 @@ class ChatMessage(BaseModel):
     tool_call_id:Optional[str]=None
     tool_calls:Optional[List[ToolCall]]=None
 
-    @field_validator("tool_calls", pre=True)
+    @field_validator("tool_calls", mode="before")
     def empty_list_none(cls, v):  # noqa: N805
         return v or None
 
@@ -107,6 +115,8 @@ class ChatCompletionRequest(BaseModel):
     session_id:Optional[str]=None
     tools:Optional[List[ToolSpec]]=None
     tool_choice:Optional[Literal["auto","none"]]="auto"
+    # 與 OpenAI 相容的串流選項（目前僅支援 include_usage）
+    stream_options: Optional[StreamOptions] = None
 
 # ==================================================================================================
 
@@ -266,24 +276,42 @@ class ChatCompletionChunk(BaseModel):
 
     `object` 固定 `"chat.completion.chunk"`，每次 SSE 傳送一個 chunk。
 
-    參考：
-    - Chat Completions 串流：
-      https://platform.openai.com/docs/api-reference/chat/streaming
+    參考：https://platform.openai.com/docs/api-reference/chat_streaming/streaming
     """
-    id: str = Field(default_factory=lambda: f"chatcmpl_{uuid.uuid4().hex[:24]}")
-    object: Literal["chat.completion.chunk"] = "chat.completion.chunk"
-    created: int = Field(default_factory=lambda: int(time.time()))
-    model: str
-    choices: List[ChoiceChunk]
+    id:str = Field(default_factory=lambda: f"chatcmpl_{uuid.uuid4().hex[:24]}")
+    object:Literal["chat.completion.chunk"] = "chat.completion.chunk"
+    created:int = Field(default_factory=lambda: int(time.time()))
+    model:str
+    choices:List[ChoiceChunk]
+    usage:Optional[Usage]=None  # 要透過設定 stream_options: {"include_usage": true}
 
     @classmethod
     def from_engine_chunk(cls, request: ChatCompletionRequest, chunk: Dict[str, Any]):
+        """依引擎輸出片段組裝成 OpenAI 串流 chunk。
+
+        此方法將內部推理引擎輸出的片段（delta 內容、工具呼叫、
+        結束原因或 usage 統計）轉換為與 OpenAI Chat Completions
+        串流相容的 `ChatCompletionChunk` 物件。
+
+        Args:
+            request (ChatCompletionRequest): 當前請求物件，主要用於帶出 `model` 值。
+            chunk (Dict[str, Any]): 引擎回傳的片段資料，支援下列鍵：
+                - `delta_content` (str): 累積的 assistant 文字增量。
+                - `tool_calls` (List[Dict]): 工具呼叫的增量資訊（可逐次補齊 name/arguments/id）。
+                - `finish_reason` (str): 本次生成結束原因（如 "stop"、"length"、"tool_calls"）。
+                - `usage` (Dict): Token 統計資訊。
+
+        Returns:
+            ChatCompletionChunk: 與 OpenAI 規格相容的串流回覆 chunk。
+
+        Note:
+            - 當 `chunk` 不含上述已知鍵時，回傳空的 `delta` 以維持串流協議。
+        """
         # chunk can be {"delta_content": "..."} or {"tool_calls": [...]}
         if "delta_content" in chunk:
-            choice = ChoiceChunk(
-                index=0,
-                delta=ChoiceDelta(role="assistant", content=chunk["delta_content"]),
-            )
+            choice = ChoiceChunk(index=0,
+                                 delta=ChoiceDelta(role="assistant", content=chunk["delta_content"]),
+                                 )
             return cls(model=request.model, choices=[choice])
         elif "tool_calls" in chunk:
             delta_calls: List[DeltaToolCall] = []
@@ -303,12 +331,14 @@ class ChatCompletionChunk(BaseModel):
         elif "finish_reason" in chunk:
             choice = ChoiceChunk(index=0, delta=ChoiceDelta(), finish_reason=chunk["finish_reason"])
             return cls(model=request.model, choices=[choice])
+        elif "usage" in chunk:
+            return cls(model=request.model, choices=[], usage=Usage(**(chunk.get("usage") or {})))
         else:
             # Fallback to empty delta
             choice = ChoiceChunk(index=0, delta=ChoiceDelta())
             return cls(model=request.model, choices=[choice])
 
-
+# ==================================================================================================
 class ModelCard(BaseModel):
     """模型列表回應項目（對齊 OpenAI Models API）。
 
@@ -320,3 +350,5 @@ class ModelCard(BaseModel):
     """
     id: str
     object: Literal["model"] = "model"
+    owned_by: Literal["Kevin.Wang"] = "Kevin.Wang"
+

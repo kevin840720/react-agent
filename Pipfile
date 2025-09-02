@@ -8,6 +8,8 @@ langsmith = "*"
 langgraph = "*"
 fastapi = "*"
 langchain-openai = "*"
+uvicorn = "*"
+python-dotenv = "*"
 
 [dev-packages]
 pytest = "*"
