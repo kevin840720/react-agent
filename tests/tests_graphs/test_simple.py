@@ -17,6 +17,7 @@ from conftest import SKIP_TESTS_USE_EXTERNAL_API_TESTS
 load_dotenv()
 
 from langchain.tools import tool
+from graphs.types import ChatPayload, Message
 
 
 @tool("dummy_tool")
@@ -45,8 +46,11 @@ class TestSimpleEngine:
         from graphs.simple import SimpleEngine
 
         engine = SimpleEngine(model_name="gpt-4o-mini", temperature=0.0, mcp_adapter=FakeMCPAdapter())
-        prompt = "Use the tool named dummy_tool to answer, and output ONLY the tool result."
-        final_text, tool_events = await engine.arun_with_events(prompt)
+        payload = ChatPayload(messages=[
+            Message(role="system", content="你是一個助理"),
+            Message(role="user", content="Use the tool named dummy_tool to answer, and output ONLY the tool result."),
+        ])
+        final_text, tool_events = await engine.arun_with_events(payload)
 
         assert isinstance(final_text, str)
         assert len(final_text.strip()) > 0
@@ -66,14 +70,17 @@ class TestSimpleEngine:
         from graphs.simple import SimpleEngine
 
         engine = SimpleEngine(model_name="gpt-4o-mini", temperature=0.0, mcp_adapter=FakeMCPAdapter())
-        prompt = "Call the tool dummy_tool and output ONLY the tool result."
+        payload = ChatPayload(messages=[
+            Message(role="system", content="你是一個助理"),
+            Message(role="user", content="Call the tool dummy_tool and output ONLY the tool result."),
+        ])
 
         saw_delta = False
         saw_finish = False
         tool_events: List[Dict[str, Any]] = []
         chunks: List[str] = []
 
-        async for ev in engine.astream_events(prompt):
+        async for ev in engine.astream_events(payload):
             assert isinstance(ev, dict)
             assert ev.get("type") in {"delta", "tool_start", "finish"}
             if ev["type"] == "delta":

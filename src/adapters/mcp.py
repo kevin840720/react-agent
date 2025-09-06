@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, List
+from typing import List
 
+from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
 from logging_.logger import get_logger
@@ -34,6 +35,6 @@ class MCPAdapter:
         self._servers = servers
         self.client = MultiServerMCPClient(servers)
 
-    async def get_langchain_tools(self) -> List[Any]:
+    async def get_langchain_tools(self) -> List[BaseTool]:
         tools = await self.client.get_tools()
         return tools

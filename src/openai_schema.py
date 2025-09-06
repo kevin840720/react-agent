@@ -110,7 +110,7 @@ class ChatCompletionRequest(BaseModel):
     """
     model:str
     messages:List[ChatMessage]
-    stream:bool=False
+    stream:bool=True
     user:Optional[str]=None
     session_id:Optional[str]=None
     tools:Optional[List[ToolSpec]]=None

@@ -7,10 +7,12 @@ import uuid
 from typing import Any, AsyncGenerator, Dict, List, Tuple, Optional
 
 from langchain.agents import AgentType, initialize_agent
+from langchain.agents.agent import AgentExecutor
 from langchain_openai import ChatOpenAI
 from langchain.callbacks.base import AsyncCallbackHandler
 
 from adapters.mcp import MCPAdapter
+from graphs.types import ChatPayload
 from tools.weather import get_weather
 
 
@@ -149,12 +151,12 @@ class SimpleEngine:
         self.tools = [get_weather]
         self.mcp_adapter = mcp_adapter
 
-    async def _build_agent(self,) -> Any:
+    async def _build_agent(self,) -> AgentExecutor:
         """
         建立代理執行個體，合併內建工具與 MCP 提供的工具。
 
         Returns:
-            Any: LangChain 代理執行個體。
+            AgentExecutor: LangChain 代理執行個體。
         """
         tools: List[Any] = list(self.tools)
         if self.mcp_adapter:
@@ -174,7 +176,7 @@ class SimpleEngine:
         return agent
 
     async def arun_with_events(self,
-                               input_text:str,
+                               payload:ChatPayload,
                                ) -> Tuple[str,List[Dict[str,Any]]]:
         """
         執行一次代理並收集過程中的工具事件。
@@ -200,17 +202,23 @@ class SimpleEngine:
                 if ev["type"] == "finish":
                     break
 
-        # Fire both agent run and drain concurrently
+        # Fire both agent run and drain concurrently (use ainvoke with chat history)
         agent = await self._build_agent()
-        run_task = asyncio.create_task(agent.arun(input_text, callbacks=[cb]))
+        history = payload.to_langchain_history()
+        run_task = asyncio.create_task(
+            agent.ainvoke({"input": history},
+                          config={"callbacks": [cb]},
+                          )
+        )
         drain_task = asyncio.create_task(drain())
 
-        final_text = await run_task
+        result = await run_task
+        final_text = result["output"]
         await drain_task
         return final_text, tool_events
 
     async def astream_events(self,
-                             input_text:str,
+                             payload:ChatPayload,
                              ) -> AsyncGenerator[Dict[str,Any],None]:
         """
         以串流方式產生事件（delta / tool_start / finish）。
@@ -228,7 +236,10 @@ class SimpleEngine:
 
         async def produce():
             agent = await self._build_agent()
-            await agent.arun(input_text, callbacks=[cb])
+            history = payload.to_langchain_history()
+            await agent.ainvoke({"input": history},
+                                config={"callbacks": [cb]},
+                                )
 
         producer = asyncio.create_task(produce())  # asyncio.create_task 會將 Coroutine 交給 event loop，立即排程執行
         try:
