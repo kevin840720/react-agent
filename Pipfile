@@ -10,6 +10,8 @@ fastapi = "*"
 langchain-openai = "*"
 uvicorn = "*"
 python-dotenv = "*"
+langchain-mcp-adapters = "*"
+langchain = "*"
 
 [dev-packages]
 pytest = "*"
