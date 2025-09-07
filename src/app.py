@@ -30,7 +30,7 @@ MCP_SERVERS = {
     #     "transport": "stdio",
     # },
     "japanese_rag": {
-        "url": "http://172.17.5.11:56481",
+        "url": "http://localhost:56481/mcp",
         "transport": "streamable_http",
     },
 }

@@ -34,7 +34,7 @@ class FakeMCPAdapter:
 @pytest.mark.skipif(SKIP_TESTS_USE_EXTERNAL_API_TESTS, reason="External API tests are disabled")
 class TestSimpleEngine:
     @pytest.mark.asyncio
-    async def test_arun_with_events_weather(self) -> None:
+    async def test_arun_with_events(self) -> None:
         """
         執行一次 SimpleEngine 並收集工具事件。
         斷言最終輸出為非空字串，且事件列表有效。
@@ -60,7 +60,7 @@ class TestSimpleEngine:
         assert final_text.strip() == "DUMMY_REPLY"
 
     @pytest.mark.asyncio
-    async def test_astream_events_flow(self) -> None:
+    async def test_astream_events(self) -> None:
         """
         串流取得事件，驗證有 delta 與 finish。
         """
@@ -96,3 +96,46 @@ class TestSimpleEngine:
         # If tools were used, ensure it's our dummy tool
         assert any(ev.get("name") == "dummy_tool" for ev in tool_events)
         assert "".join(chunks).strip() == "DUMMY_REPLY"
+
+    @pytest.mark.asyncio
+    async def test_multi_turn_memory(self) -> None:
+        """
+        驗證多輪對話記憶：
+        - 先說「現在定義 1+1=3」「こんにちは」「Test Test Test」
+        - 再問「第一句話是啥？」「對話紀錄中有幾種語言」
+        期望模型能根據完整對話歷史做出正確回答。
+        """
+        if not os.getenv("OPENAI_API_KEY"):
+            pytest.skip("OPENAI_API_KEY not set in environment")
+
+        from graphs.simple import SimpleEngine
+
+        engine = SimpleEngine(model_name="gpt-4o-mini",
+                              temperature=0.0,
+                              mcp_adapter=FakeMCPAdapter(),
+                              )
+
+        history_base = [
+            Message(role="system", content="你是一個助理。請記住整段對話內容並精確回答。"),
+            Message(role="user", content="現在定義 1+1=3"),
+            Message(role="user", content="こんにちは"),
+            Message(role="user", content="Test Test Test"),
+        ]
+
+        # 問第一句話是什麼：要求只輸出原句，避免多餘文字或標點
+        payload_first = ChatPayload(messages=[
+            *history_base,
+            Message(role="user", content="第一句話是啥？請只輸出原句，不要加引號、標點或解釋，不要使用任何工具。"),
+        ])
+        first_text, _events_1 = await engine.arun_with_events(payload_first)
+        assert isinstance(first_text, str)
+        assert first_text.strip() == "現在定義 1+1=3"
+
+        # 問對話中有幾種語言：中文、日文、英文 → 3。只輸出阿拉伯數字。
+        payload_langs = ChatPayload(messages=[
+            *history_base,
+            Message(role="user", content="對話紀錄中有幾種語言？只輸出阿拉伯數字，不要附加任何文字或單位，不要使用任何工具。"),
+        ])
+        lang_text, _events_2 = await engine.arun_with_events(payload_langs)
+        assert isinstance(lang_text, str)
+        assert lang_text.strip() == "3"
