@@ -18,7 +18,7 @@ logger = get_logger(__name__)
 
 from fastapi.middleware.cors import CORSMiddleware
 
-# ============================== MCPS Management ==============================
+# ============================== MCPs Management ==============================
 from adapters.mcp import MCPAdapter
 
 # 已註冊的 MCP 伺服器清單
