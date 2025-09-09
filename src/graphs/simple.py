@@ -4,26 +4,21 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from typing import Any, AsyncGenerator, Dict, Hashable, List, Tuple
-from typing_extensions import Annotated, TypedDict
+from typing import Any, AsyncGenerator, Dict, List, Tuple, Optional
 
 from langchain.agents import AgentType, initialize_agent
 from langchain.agents.agent import AgentExecutor
-from langchain_core.tools.base import BaseTool
-from langchain_core.messages import BaseMessage
 from langchain_openai import ChatOpenAI
+from langchain_core.tools.base import BaseTool
 from langchain.callbacks.base import AsyncCallbackHandler
 
-from langgraph.graph import StateGraph, START, END
-from langgraph.graph.state import CompiledStateGraph
-from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode
-from langchain_core.messages import AIMessage
 
 from adapters.mcp import MCPAdapter
 from graphs.types import ChatPayload
+from logging_.logger import get_logger
 from tools.weather import get_weather
 
+logger = get_logger(__name__)
 
 class StreamCollector(AsyncCallbackHandler):
     """
@@ -160,22 +155,24 @@ class SimpleEngine:
         self.tools = [get_weather]
         self.mcp_adapter = mcp_adapter
 
-    async def _build_agent(self,) -> AgentExecutor:
+        self._chain:Optional[AgentExecutor] = None
+
+    async def _build_agent(self) -> AgentExecutor:
         """
         建立代理執行個體，合併內建工具與 MCP 提供的工具。
 
         Returns:
             AgentExecutor: LangChain 代理執行個體。
         """
-        tools: List[Any] = list(self.tools)
+        tools: List[BaseTool] = list(self.tools)
         if self.mcp_adapter:
             try:
                 mcp_tools = await self.mcp_adapter.get_langchain_tools()
                 if mcp_tools:
                     tools.extend(mcp_tools)
             except Exception:
-                # 若 MCP 工具取得失敗，降級只使用內建工具
-                pass
+                logger.exception(f"Failed to load MCP tools")
+
         agent = initialize_agent(tools=tools,
                                  llm=self.llm,
                                  agent=AgentType.OPENAI_FUNCTIONS,
@@ -183,6 +180,11 @@ class SimpleEngine:
                                  handle_parsing_errors=True,
                                  )
         return agent
+
+    async def get_agent(self,)-> AgentExecutor:
+        if not self._chain:
+            self._chain = await self._build_agent()
+        return self._chain
 
     async def arun_with_events(self,
                                payload:ChatPayload,
@@ -193,7 +195,7 @@ class SimpleEngine:
         此方法同時啟動代理與事件排水協程，最終回傳文字輸出與工具事件列表。
 
         Args:
-            input_text (str): 使用者輸入文字。
+            payload (ChatPayload): 完整多輪對話負載（含歷史）。
 
         Returns:
             Tuple[str, List[Dict[str, Any]]]: (最終輸出文字, 工具事件列表)。
@@ -212,7 +214,7 @@ class SimpleEngine:
                     break
 
         # Fire both agent run and drain concurrently (use ainvoke with chat history)
-        agent = await self._build_agent()
+        agent = await self.get_agent()
         history = payload.to_langchain_history()
         run_task = asyncio.create_task(
             agent.ainvoke({"input": history},
@@ -235,7 +237,7 @@ class SimpleEngine:
         建立事件佇列並透過回呼逐步寫入，呼叫端可逐項取得事件。
 
         Args:
-            input_text (str): 使用者輸入文字。
+            payload (ChatPayload): 完整多輪對話負載（含歷史）。
 
         Yields:
             Dict[str, Any]: 事件物件，例如 {"type": "delta" | "tool_start" | "finish", ...}。
@@ -244,7 +246,7 @@ class SimpleEngine:
         cb = StreamCollector(queue)
 
         async def produce():
-            agent = await self._build_agent()
+            agent = await self.get_agent()
             history = payload.to_langchain_history()
             await agent.ainvoke({"input": history},
                                 config={"callbacks": [cb]},
