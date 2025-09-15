@@ -1,129 +1,263 @@
+
 from __future__ import annotations
 
-import os
-from typing import Any, AsyncGenerator, Dict, List, Optional, Literal
-from ..openai_schema import ChatMessage, ToolSpec
-from .base import Engine
+import asyncio
+import json
+import uuid
+from typing import Any, AsyncGenerator, Dict, List, Tuple, Optional
 
-try:
-    # OpenAI Python SDK v1
-    from openai import AsyncOpenAI  # type: ignore
-except Exception:  # pragma: no cover - fallback for environments without openai installed yet
-    AsyncOpenAI = None  # type: ignore
+from langchain.agents import AgentType, initialize_agent
+from langchain.agents.agent import AgentExecutor
+from langchain_openai import ChatOpenAI
+from langchain_core.tools.base import BaseTool
+from langchain.callbacks.base import AsyncCallbackHandler
 
 
-class SimpleEngine(Engine):
-    """Minimal OpenAI-compatible chat engine for OpenWebUI.
+from adapters.mcp import MCPAdapter
+from graphs.types import ChatPayload
+from logging_.logger import get_logger
+from tools.weather import get_weather
 
-    - Forwards `tools` and `tool_choice` to OpenAI.
-    - If the model emits tool_calls, returns them with finish_reason="tool_calls".
-    - Non-stream uses Chat Completions; stream yields full text once or tool_calls then finish.
+logger = get_logger(__name__)
+
+class StreamCollector(AsyncCallbackHandler):
+    """
+    收集並轉發 LangChain 事件到 asyncio.Queue 的回呼處理器。
+
+    提供以下事件攔截：
+    - on_agent_action: 代理執行動作時觸發 (langchain.agents.agent.AgentAction)
+    - on_agent_finish: 代理完成時觸發 (langchain.agents.agent.AgentFinish)
+    - on_chain_start: Chain 開始執行時觸發 (langchain.chains.base.Chain)
+    - on_chain_end: Chain 結束執行時觸發 (Chain 回傳 outputs: Dict[str, Any])
+    - on_chain_error: Chain 執行錯誤時觸發
+    - on_chat_model_start: Chat 模型開始時觸發 (langchain_core.language_models.chat_models.BaseChatModel)
+    - on_llm_start: LLM 開始執行時觸發 (langchain_core.language_models.llms.BaseLLM)
+    - on_llm_new_token: LLM 輸出新 token 時觸發
+    - on_llm_end: LLM 結束執行時觸發 (langchain_core.outputs.LLMResult)
+    - on_llm_error: LLM 執行錯誤時觸發
+    - on_tool_start: 工具呼叫開始時觸發 (langchain.tools.base.BaseTool)
+    - on_tool_end: 工具呼叫結束時觸發
+    - on_tool_error: 工具呼叫錯誤時觸發
+    - on_retriever_start: 檢索開始時觸發 (langchain.schema.retriever.BaseRetriever)
+    - on_retriever_end: 檢索結束時觸發 (List[langchain_core.documents.Document])
+    - on_retriever_error: 檢索錯誤時觸發
+    - on_retry: 重試事件觸發
+    - on_text: 一般文字事件觸發(就只是單純的手動 Log，你可以紀錄 log 到 queue 中)
+    - on_custom_event: 自定義事件觸發
     """
 
-    def __init__(self, model: str, api_key: str | None = None):
-        requested = (model or "").strip()
-        if not requested:
-            raise ValueError("model is required")
-        self.model = requested
-        super().__init__(self.model, api_key)
+    def __init__(self,
+                 queue:asyncio.Queue,
+                 ):
+        """
+        初始化回呼處理器，將事件發送到指定的 asyncio.Queue。
 
-        # Lazy client init to avoid import issues when not needed
-        # If an explicit api_key is provided (e.g., via Authorization header), use it.
-        # Otherwise, fall back to env var (supports .env when loaded by app).
-        api_key = api_key or os.getenv("OPENAI_API_KEY")
-        if AsyncOpenAI is None:
-            raise RuntimeError(
-                "openai package not available. Please install 'openai>=1.0' or keep langchain-openai dependency."
-            )
-        if not api_key:
-            raise RuntimeError("OPENAI_API_KEY is required for SimpleEngine")
-        self._client = AsyncOpenAI(api_key=api_key)
+        Args:
+            queue (asyncio.Queue): 事件要寫入的佇列。
+        """
+        self.q = queue
 
-    def _to_openai_messages(self,
-                            messages: List[ChatMessage],
-                            ) -> List[Dict[str, str]]:
-        out: List[Dict[str, str]] = []
-        for m in messages:
-            # pydantic model: src/adapters/openai_schema.ChatMessage
-            role = getattr(m, "role", None) or "user"
-            content = getattr(m, "content", None) or ""
-            if role not in ("system", "user", "assistant"):
-                # Skip tool messages in simple mode
-                continue
-            out.append({"role": role, "content": content})
-        return out
+    async def on_llm_new_token(self,
+                               token:str,
+                               **kwargs:Any,
+                               ) -> None:
+        """
+        接收 LLM 逐 token 的輸出並寫入事件佇列。
 
-    async def run(self,
-                  messages:List[ChatMessage],
-                  tools:Optional[List[ToolSpec]]=None,
-                  tool_choice:Optional[Literal["auto", "none"]]=None,
-                  ) -> Dict[str, Any]:
-        oai_msgs = self._to_openai_messages(messages)
-        kwargs: Dict[str, Any] = {"model": self.model,
-                                  "messages": oai_msgs,
-                                  "stream": False,
-                                  }
-        if tools:
-            # Ensure plain dicts for OpenAI client
-            try:
-                kwargs["tools"] = [t.model_dump() for t in tools]  # pydantic models -> dict
-            except Exception:
-                kwargs["tools"] = tools  # already dict-like
-            # Only forward tool_choice when tools are present (OpenAI requirement)
-            if tool_choice is not None:
-                kwargs["tool_choice"] = tool_choice
+        Args:
+            token (str): LLM 新產生的 token。
+            **kwargs: 其他回呼上下文參數。
+        """
+        await self.q.put({"type": "delta",
+                          "text": token,
+                          })
 
-        resp = await self._client.chat.completions.create(**kwargs)
+    async def on_chain_end(self,
+                           outputs:Dict[str, Any],
+                           **kwargs:Any,
+                           ) -> None:
+        """
+        在 Chain 結束時寫入 finish 事件。
 
-        choice = resp.choices[0]
-        msg = choice.message
-        finish = choice.finish_reason or "stop"
+        Args:
+            outputs (Dict[str, Any]): Chain 的輸出結果。
+            **kwargs: 其他回呼上下文參數。
+        """
+        await self.q.put({"type": "finish"})
 
-        usage = resp.usage
-        usage_dict = {
-            "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
-            "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
-            "total_tokens": getattr(usage, "total_tokens", 0) or 0,
-        } if usage else {}
+    async def on_tool_start(self,
+                            serialized:Dict[str,Any],
+                            input_str:str,
+                            **kwargs:Any,
+                            ) -> None:
+        """
+        工具呼叫開始時觸發：嘗試解析參數並送出工具事件。
 
-        # If tool calls present, return tool_calls result instead of text
-        tc_out: List[Dict[str, Any]] = []
-        tool_calls = getattr(msg, "tool_calls", None)
-        if tool_calls:
-            for tc in tool_calls:
-                func = getattr(tc, "function", None)
-                tc_out.append(
-                    {
-                        "id": getattr(tc, "id", None),
-                        "type": "function",
-                        "function": {
-                            "name": getattr(func, "name", None) if func else None,
-                            "arguments": getattr(func, "arguments", None) if func else None,
+        行為:
+        - 嘗試以 JSON 解析 `input_str`；成功則原樣作為參數字串。
+        - 若解析失敗，則以 {"input": 原字串} 包裝後再序列化為 JSON。
+
+        Args:
+            serialized (Dict[str, Any]): LangChain 序列化後的工具描述。**沒有固定架構**，以下是其中一種可能
+                {
+                    "id": ["langchain", "tools", "base", "Tool"],
+                    "lc": 1,
+                    "type": "constructor",
+                    "kwargs": {
+                        "name": "get_weather",
+                        "description": "Get weather by city",
+                        "args_schema": {"title": "GetWeatherInput", "type": "object"}
                         },
-                    }
-                )
-        if tc_out:
-            return {"tool_calls": tc_out, "finish_reason": finish or "tool_calls", "usage": usage_dict}
+                    "name": "get_weather"
+                }
+            input_str (str): 工具呼叫的原始參數字串。
+            **kwargs: 其他回呼上下文參數。
+        """
+        # Best-effort parse arguments as JSON
+        try:
+            _ = json.loads(input_str)  # 檢查是否為有效 json
+            args_json = input_str
+        except Exception:
+            args_json = json.dumps({"input": input_str})
+        await self.q.put(
+            {
+                "type": "tool_start",
+                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "name": serialized.get("name") or serialized.get("name_tool") or "tool",
+                "arguments_json": args_json,
+            }
+        )
 
-        text = msg.content or ""
-        return {"content": text, "finish_reason": finish, "usage": usage_dict}
 
-    async def run_stream(
-        self,
-        messages: List[ChatMessage],
-        tools: Optional[List[ToolSpec]] = None,
-        tool_choice: Optional[Literal["auto", "none"]] = None,
-        timeout_s: Optional[int] = None,  # ignored here; caller handles timeouts
-    ) -> AsyncGenerator[Dict[str, Any], None]:
-        # Minimal approach: call non-stream, then yield as OpenAI-style chunks.
-        result = await self.run(messages=messages,
-                                tools=tools,
-                                tool_choice=tool_choice,
+class SimpleEngine:
+    """A one-shot agent using OpenAI Functions with a small toolset.
+
+    - Executes tools server-side
+    - Supports token streaming via callbacks
+    """
+
+    def __init__(self,
+                 model_name:str,
+                 temperature:float=0.7,
+                 mcp_adapter:MCPAdapter=None,
+                 ):
+        """
+        建立一個使用 OpenAI Functions 的簡易代理引擎。
+
+        Args:
+            model_name (str): 使用的聊天模型名稱。
+            temperature (float, optional): 取樣溫度，預設 0.7。
+        """
+        self.llm = ChatOpenAI(model=model_name,
+                              temperature=temperature,
+                              streaming=True,
+                              )
+        self.tools = [get_weather]
+        self.mcp_adapter = mcp_adapter
+
+        self._chain:Optional[AgentExecutor] = None
+
+    async def _build_agent(self) -> AgentExecutor:
+        """
+        建立代理執行個體，合併內建工具與 MCP 提供的工具。
+
+        Returns:
+            AgentExecutor: LangChain 代理執行個體。
+        """
+        tools: List[BaseTool] = list(self.tools)
+        if self.mcp_adapter:
+            try:
+                mcp_tools = await self.mcp_adapter.get_langchain_tools()
+                if mcp_tools:
+                    tools.extend(mcp_tools)
+            except Exception:
+                logger.exception(f"Failed to load MCP tools")
+
+        agent = initialize_agent(tools=tools,
+                                 llm=self.llm,
+                                 agent=AgentType.OPENAI_FUNCTIONS,
+                                 verbose=False,
+                                 handle_parsing_errors=True,
+                                 )
+        return agent
+
+    async def get_agent(self,)-> AgentExecutor:
+        if not self._chain:
+            self._chain = await self._build_agent()
+        return self._chain
+
+    async def arun_with_events(self,
+                               payload:ChatPayload,
+                               ) -> Tuple[str,List[Dict[str,Any]]]:
+        """
+        執行一次代理並收集過程中的工具事件。
+
+        此方法同時啟動代理與事件排水協程，最終回傳文字輸出與工具事件列表。
+
+        Args:
+            payload (ChatPayload): 完整多輪對話負載（含歷史）。
+
+        Returns:
+            Tuple[str, List[Dict[str, Any]]]: (最終輸出文字, 工具事件列表)。
+        """
+        queue:asyncio.Queue = asyncio.Queue()  # 自動避免 race condition 的 Queue
+        cb = StreamCollector(queue)
+        tool_events:List[Dict[str,Any]] = []
+
+        async def drain() -> None:
+            # Drain events but keep for return
+            while True:
+                ev = await queue.get()
+                if ev["type"] == "tool_start":
+                    tool_events.append(ev)
+                if ev["type"] == "finish":
+                    break
+
+        # Fire both agent run and drain concurrently (use ainvoke with chat history)
+        agent = await self.get_agent()
+        history = payload.to_langchain_history()
+        run_task = asyncio.create_task(
+            agent.ainvoke({"input": history},
+                          config={"callbacks": [cb]},
+                          )
+        )
+        drain_task = asyncio.create_task(drain())
+
+        result = await run_task
+        final_text = result["output"]
+        await drain_task
+        return final_text, tool_events
+
+    async def astream_events(self,
+                             payload:ChatPayload,
+                             ) -> AsyncGenerator[Dict[str,Any],None]:
+        """
+        以串流方式產生事件（delta / tool_start / finish）。
+
+        建立事件佇列並透過回呼逐步寫入，呼叫端可逐項取得事件。
+
+        Args:
+            payload (ChatPayload): 完整多輪對話負載（含歷史）。
+
+        Yields:
+            Dict[str, Any]: 事件物件，例如 {"type": "delta" | "tool_start" | "finish", ...}。
+        """
+        queue: asyncio.Queue = asyncio.Queue()
+        cb = StreamCollector(queue)
+
+        async def produce():
+            agent = await self.get_agent()
+            history = payload.to_langchain_history()
+            await agent.ainvoke({"input": history},
+                                config={"callbacks": [cb]},
                                 )
-        if "tool_calls" in result:
-            yield {"tool_calls": result["tool_calls"]}
-            yield {"finish_reason": result.get("finish_reason", "tool_calls")}
-            return
-        if result.get("content"):
-            yield {"delta_content": result["content"]}
-        yield {"finish_reason": result.get("finish_reason", "stop")}
+
+        producer = asyncio.create_task(produce())  # asyncio.create_task 會將 Coroutine 交給 event loop，立即排程執行
+        try:
+            while True:
+                ev = await queue.get()
+                yield ev
+                if ev["type"] == "finish":
+                    break
+        finally:
+            await asyncio.wait([producer], timeout=0)  # asyncio.wait 你要等待協程的策略以時間

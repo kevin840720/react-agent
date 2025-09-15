@@ -1,36 +1,41 @@
 from __future__ import annotations
 
-import asyncio
-import json
-import os
-import time
-from typing import AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional
+import re
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse, JSONResponse
 from dotenv import load_dotenv
-
-# Local modules
-from .config import settings
-from .logging.logger import get_logger
-from .openai_schema import (
+from logging_.logger import get_logger
+from openai_schema import (
+    ModelCard,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionChunk,
-    ChatMessage,
-    ModelCard,
 )
-from .adapters.sse import format_sse
-from .graphs.simple import SimpleEngine
-from .graphs.react import ReActEngine
-from .graphs.base import Engine
-from .observability.langsmith import tracer
-
 
 logger = get_logger(__name__)
 
 from fastapi.middleware.cors import CORSMiddleware
+
+# ============================== MCPs Management ==============================
+from adapters.mcp import MCPAdapter
+
+# 已註冊的 MCP 伺服器清單
+MCP_SERVERS = {
+    # "duckduckgo": { 
+    #     "command": "docker",
+    #     # Make sure to update to the full absolute path to your math_server.py file
+    #     "args": ["run", "-i", "--rm", "mcp/duckduckgo"],
+    #     "transport": "stdio",
+    # },
+    "japanese_rag": {
+        "url": "http://localhost:56481/mcp",
+        "transport": "streamable_http",
+    },
+}
+MCP_INSTANCE = MCPAdapter(servers=MCP_SERVERS) if MCPAdapter else None
+# ============================================================================
 
 app = FastAPI(title="React Agent API", version="0.2")
 
@@ -44,6 +49,9 @@ load_dotenv()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "http://0.0.0.0:8080",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
         "http://0.0.0.0:3000",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
@@ -60,176 +68,337 @@ async def list_models() -> Dict[str, List[ModelCard]]:
     # Minimal list for OpenWebUI (use real OpenAI IDs)
     models = [
         ModelCard(id="react-gpt-4o", object="model"),
-        ModelCard(id="react-gpt-4o-mini", object="model"),
+        ModelCard(id="simple-gpt-4o", object="model"),
         ModelCard(id="react-gpt-4.1", object="model"),
-        ModelCard(id="react-gpt-4.1-mini", object="model"),
+        ModelCard(id="simple-gpt-4.1", object="model"),
     ]
     return {"data": [m.model_dump() for m in models]}
 
 
-def _build_engine(model: str, api_key: Optional[str]) -> Engine:
-    m = (model or "").strip()
-    if m.startswith("react-"):
-        # Strip prefix and pass real model to ReActEngine
-        return ReActEngine(model=m[len("react-"):], api_key=api_key)
-    if m.startswith("simple-"):
-        # Strip prefix for cleanliness; SimpleEngine also accepts raw model
-        return SimpleEngine(model=m[len("simple-"):], api_key=api_key)
-    # Fallback to SimpleEngine with provided model
-    return SimpleEngine(model=m, api_key=api_key)
+# ============================== Simple Chat Completions ==============================
+# Lightweight in-memory session history (per session_id)
+_SESSIONS: Dict[str, List[Dict[str, Any]]] = {}
 
 
-async def run_completion(req: ChatCompletionRequest,
-                         request_id: str,
-                         deadline_s: int,
-                         api_key: Optional[str] = None,
-                         ) -> ChatCompletionResponse:
-    start = time.time()
+def _resolve_model(model_id: str) -> str:
+    """Strip registered engine prefix: <prefix>-<provider-model> -> <provider-model>."""
+    try:
+        prefixes = list(ENGINE_REGISTRY.keys())
+    except Exception:
+        prefixes = ["simple", "react"]
+    for p in prefixes:
+        tag = f"{p}-"
+        if model_id.startswith(tag):
+            return model_id[len(tag):]
+    return model_id
 
-    # Build minimal engine (simple OpenAI passthrough)
-    engine = _build_engine(req.model, api_key)
 
-    with tracer.trace(
-        name="chat.completions",
-        tags={
-            "user_id": req.user or "anonymous",
-            "session_id": req.session_id or "default",
-            "model_id": req.model,
+async def _run_simple_agent(req:ChatCompletionRequest) -> Dict[str,Any]:
+    """Run a single-turn simple agent with a built-in tool.
+
+    Returns engine result dict: { content, finish_reason, usage?, tool_calls? }
+    """
+    try:
+        from graphs.simple import SimpleEngine
+    except Exception as e:  # pragma: no cover
+        logger.exception("Failed to import SimpleAgent")
+        raise HTTPException(status_code=500, detail=f"Agent load failed: {e}")
+
+    model_name = _resolve_model(req.model)
+
+    # Maintain very light session memory (append-only, not required by agent)
+    if req.session_id:
+        hist = _SESSIONS.setdefault(req.session_id, [])
+        hist.extend([m.model_dump() for m in req.messages])
+
+    # Take last user content as the current input; OpenWebUI usually sends the window.
+    last_user = next((m for m in reversed(req.messages) if m.role == "user" and m.content), None)
+    if not last_user:
+        raise HTTPException(status_code=400, detail="No user message content provided")
+
+    agent = SimpleEngine(model_name=model_name, mcp_adapter=MCP_INSTANCE)
+    # Execute tools server-side and produce a final answer string
+    result_text, tool_events = await agent.arun_with_events(last_user.content)
+
+    # For MVP, emit tool_calls-like hint for UI (non-standard visualization)
+    tool_calls = [
+        {
+            "id": ev["id"],
+            "type": "function",
+            "function": {"name": ev["name"], "arguments": ev.get("arguments_json", "{}")},
+        }
+        for ev in tool_events
+        if ev.get("phase") == "start"
+    ]
+
+    return {
+        "content": result_text,
+        "finish_reason": "stop",
+        "tool_calls": tool_calls or None,
+        "usage": {
+            # Minimal placeholders; can be filled by provider telemetry later
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
         },
-    ) as t:
-        try:
-            with tracer.span("reasoning"):
-                result = await asyncio.wait_for(
-                    engine.run(messages=req.messages,
-                               tools=req.tools,
-                               tool_choice=req.tool_choice,
-                               ),
-                    timeout=deadline_s,
-                )
-
-            with tracer.span("formatting"):
-                response = ChatCompletionResponse.from_engine_result(
-                    request=req, result=result
-                )
-
-        except asyncio.TimeoutError:
-            t.error = True
-            raise HTTPException(status_code=504, detail="Request timed out")
-        except Exception as e:
-            t.error = True
-            logger.exception("/v1/chat/completions failed: %s", e)
-            raise HTTPException(status_code=500, detail="Internal server error")
-
-    elapsed = time.time() - start
-    if elapsed > 15:
-        tracer.tag("slow_request", True)
-
-    return response
+    }
 
 
-async def stream_completion(req: ChatCompletionRequest,
-                            request_id: str,
-                            deadline_s: int,
-                            api_key: Optional[str] = None,
-                            ) -> StreamingResponse:
-    engine = _build_engine(req.model, api_key)
+async def _stream_simple_agent(req:ChatCompletionRequest) -> AsyncGenerator[bytes,None]:
+    """SSE stream: emit assistant deltas; include pseudo-lines for tools."""
+    try:
+        from graphs.simple import SimpleEngine
+    except Exception as e:  # pragma: no cover
+        logger.exception("Failed to import SimpleAgent")
+        yield b"data: {\"error\": \"Agent load failed\"}\n\n"
+        return
 
-    async def event_gen() -> AsyncGenerator[bytes, None]:
-        started = time.time()
-        with tracer.trace(
-            name="chat.completions.stream",
-            tags={
-                "user_id": req.user or "anonymous",
-                "session_id": req.session_id or "default",
-                "model_id": req.model,
-            },
-        ) as t:
-            try:
-                async for chunk in engine.run_stream(
-                    messages=req.messages, tools=req.tools, tool_choice=req.tool_choice, timeout_s=deadline_s
-                ):
-                    with tracer.span("stream_chunk"):
-                        payload = ChatCompletionChunk.from_engine_chunk(
-                            request=req, chunk=chunk
+    model_name = _resolve_model(req.model)
+
+    if req.session_id:
+        hist = _SESSIONS.setdefault(req.session_id, [])
+        hist.extend([m.model_dump() for m in req.messages])
+
+    last_user = next((m for m in reversed(req.messages) if m.role == "user" and m.content), None)
+    if not last_user:
+        yield b"data: {\"error\": \"No user message\"}\n\n"
+        yield b"data: [DONE]\n\n"
+        return
+
+    agent = SimpleEngine(model_name=model_name, mcp_adapter=MCP_INSTANCE)
+
+    async for ev in agent.astream_events(last_user.content):
+        if ev["type"] == "delta":
+            chunk = ChatCompletionChunk.from_engine_chunk(req, {"delta_content": ev["text"]})
+            yield f"data: {chunk.model_dump_json()}\n\n".encode()
+        elif ev["type"] == "tool_start":
+            # Represent tool call start as a tool_calls delta (best-effort for UI)
+            tool_delta = {
+                "tool_calls": [
+                    {
+                        "id": ev["id"],
+                        "function": {"name": ev["name"], "arguments": ev.get("arguments_json", "{}")},
+                    }
+                ]
+            }
+            chunk = ChatCompletionChunk.from_engine_chunk(req, tool_delta)
+            yield f"data: {chunk.model_dump_json()}\n\n".encode()
+        elif ev["type"] == "finish":
+            chunk = ChatCompletionChunk.from_engine_chunk(req, {"finish_reason": "stop"})
+            yield f"data: {chunk.model_dump_json()}\n\n".encode()
+            if req.stream_options and req.stream_options.include_usage:
+                usage_chunk = ChatCompletionChunk.from_engine_chunk(req, {"usage": {}})
+                yield f"data: {usage_chunk.model_dump_json()}\n\n".encode()
+            break
+
+    yield b"data: [DONE]\n\n"
+
+ 
+# ============================== ReAct (LangGraph) Chat ==============================
+async def _run_react_agent(req:ChatCompletionRequest) -> Dict[str,Any]:
+    try:
+        from graphs.react import ReActEngine
+    except Exception as e:  # pragma: no cover
+        logger.exception("Failed to import ReActEngine")
+        raise HTTPException(status_code=500, detail=f"Agent load failed: {e}")
+
+    model_name = _resolve_model(req.model)
+
+    if req.session_id:
+        hist = _SESSIONS.setdefault(req.session_id, [])
+        hist.extend([m.model_dump() for m in req.messages])
+
+    last_user = next((m for m in reversed(req.messages) if m.role == "user" and m.content), None)
+    if not last_user:
+        raise HTTPException(status_code=400, detail="No user message content provided")
+
+    agent = ReActEngine(model_name=model_name, mcp_adapter=MCP_INSTANCE)
+    result_text, tool_events = await agent.arun_with_events(last_user.content)
+
+    tool_calls = [
+        {
+            "id": ev["id"],
+            "type": "function",
+            "function": {"name": ev["name"], "arguments": ev.get("arguments_json", "{}")},
+        }
+        for ev in tool_events
+        if ev.get("phase") == "start"
+    ]
+
+    return {
+        "content": result_text,
+        "finish_reason": "stop",
+        "tool_calls": tool_calls or None,
+        "usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        },
+    }
+
+
+async def _stream_react_agent(req:ChatCompletionRequest) -> AsyncGenerator[bytes,None]:
+    try:
+        from graphs.react import ReActEngine
+    except Exception as e:  # pragma: no cover
+        logger.exception("Failed to import ReActEngine")
+        yield b"data: {\"error\": \"Agent load failed\"}\n\n"
+        return
+
+    model_name = _resolve_model(req.model)
+
+    if req.session_id:
+        hist = _SESSIONS.setdefault(req.session_id, [])
+        hist.extend([m.model_dump() for m in req.messages])
+
+    last_user = next((m for m in reversed(req.messages) if m.role == "user" and m.content), None)
+    if not last_user:
+        yield b"data: {\"error\": \"No user message\"}\n\n"
+        yield b"data: [DONE]\n\n"
+        return
+
+    agent = ReActEngine(model_name=model_name, mcp_adapter=MCP_INSTANCE)
+
+    async for ev in agent.astream_events(last_user.content):
+        if ev["type"] == "delta":
+            chunk = ChatCompletionChunk.from_engine_chunk(req, {"delta_content": ev["text"]})
+            yield f"data: {chunk.model_dump_json()}\n\n".encode()
+        elif ev["type"] == "tool_start":
+            tool_delta = {
+                "tool_calls": [
+                    {
+                        "id": ev["id"],
+                        "function": {"name": ev["name"], "arguments": ev.get("arguments_json", "{}")},
+                    }
+                ]
+            }
+            chunk = ChatCompletionChunk.from_engine_chunk(req, tool_delta)
+            yield f"data: {chunk.model_dump_json()}\n\n".encode()
+        elif ev["type"] == "finish":
+            chunk = ChatCompletionChunk.from_engine_chunk(req, {"finish_reason": "stop"})
+            yield f"data: {chunk.model_dump_json()}\n\n".encode()
+            if req.stream_options and req.stream_options.include_usage:
+                usage_chunk = ChatCompletionChunk.from_engine_chunk(req, {"usage": {}})
+                yield f"data: {usage_chunk.model_dump_json()}\n\n".encode()
+            break
+
+    yield b"data: [DONE]\n\n"
+
+
+# ============================== Engine Register ==============================
+# 將可用引擎以 prefix 註冊，新增引擎時在此加入一行即可。
+from graphs.simple import SimpleEngine
+from graphs.react import ReActEngine
+from graphs.types import ChatPayload, Message
+
+ENGINE_REGISTRY:Dict[str,Any] = {
+    "simple": SimpleEngine,
+    "react": ReActEngine,
+}
+
+
+def _parse_model_to_engine(model_id:str) -> tuple[str,str]:
+    """傳回 (provider_model, engine_prefix)。
+
+    - 支援 simple-*, react-*
+    - 若是原生 provider id（如 gpt-4o），預設走 simple 引擎
+    """
+    prefix = r"|".join(ENGINE_REGISTRY.keys())
+    regex = re.match(fr"^({prefix})-(.+)$", model_id)
+    if regex:
+        return regex.group(2), regex.group(1)
+    raise HTTPException(status_code=400,
+                        detail=f"Unknown model: {model_id}",
                         )
-                        yield format_sse(payload.json())
-                # 若要求包含 usage，於結束前補一個 usage chunk（choices 可為空）
-                if getattr(req, "stream_options", None) and getattr(req.stream_options, "include_usage", False):
-                    usage_chunk = ChatCompletionChunk.from_engine_chunk(
-                        request=req,
-                        chunk={
-                            "usage": {
-                                "prompt_tokens": 0,
-                                "completion_tokens": 0,
-                                "total_tokens": 0,
-                            }
-                        },
-                    )
-                    yield format_sse(usage_chunk.json())
-                yield format_sse("[DONE]")
-            except asyncio.TimeoutError:
-                t.error = True
-                yield format_sse(json.dumps({"error": {"message": "timeout"}}))
-            except Exception as e:
-                t.error = True
-                logger.exception("streaming failed: %s", e)
-                yield format_sse(json.dumps({"error": {"message": "internal error"}}))
-            finally:
-                elapsed = time.time() - started
-                if elapsed > 15:
-                    tracer.tag("slow_request", True)
 
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+def _create_engine(engine_prefix:str, provider_model:str):
+    cls = ENGINE_REGISTRY.get(engine_prefix)
+    if not cls:
+        raise HTTPException(status_code=400,
+                            detail=f"Unsupported engine: {engine_prefix}",
+                            )
+    return cls(model_name=provider_model,
+               mcp_adapter=MCP_INSTANCE,
+               )
+
+
+async def _run_engine(req:ChatCompletionRequest,
+                      engine:any,
+                      ) -> Dict[str,Any]:
+    if req.session_id:
+        hist = _SESSIONS.setdefault(req.session_id, [])
+        hist.extend([_.model_dump() for _ in req.messages])
+    msgs = [Message(role=m.role, content=m.content) for m in req.messages if m.content]
+    if not msgs:
+        raise HTTPException(status_code=400,
+                            detail="No user message content provided",
+                            )
+    result_text, tool_events = await engine.arun_with_events(ChatPayload(messages=msgs))
+    tool_calls = [
+        {
+            "id": ev["id"],
+            "type": "function",
+            "function": {"name": ev["name"], "arguments": ev.get("arguments_json", "{}")},
+        }
+        for ev in tool_events
+        if ev.get("phase") == "start"
+    ] or None
+    return {
+        "content": result_text,
+        "finish_reason": "stop",
+        "tool_calls": tool_calls,
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+
+
+async def _stream_engine(req:ChatCompletionRequest, engine:any) -> AsyncGenerator[bytes,None]:
+    if req.session_id:
+        hist = _SESSIONS.setdefault(req.session_id, [])
+        hist.extend([m.model_dump() for m in req.messages])
+    msgs = [Message(role=m.role, content=m.content) for m in req.messages if m.content]
+    if not msgs:
+        yield b"data: {\"error\": \"No user message\"}\n\n"
+        yield b"data: [DONE]\n\n"
+        return
+    async for ev in engine.astream_events(ChatPayload(messages=msgs)):
+        if ev["type"] == "delta":
+            chunk = ChatCompletionChunk.from_engine_chunk(req, {"delta_content": ev["text"]})
+            yield f"data: {chunk.model_dump_json()}\n\n".encode()
+        elif ev["type"] == "finish":
+            chunk = ChatCompletionChunk.from_engine_chunk(req, {"finish_reason": "stop"})
+            yield f"data: {chunk.model_dump_json()}\n\n".encode()
+            if req.stream_options and req.stream_options.include_usage:
+                usage_chunk = ChatCompletionChunk.from_engine_chunk(req, {"usage": {}})
+                yield f"data: {usage_chunk.model_dump_json()}\n\n".encode()
+            break
+    yield b"data: [DONE]\n\n"
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(request: Request):
-    print("method =", request.method, flush=True)
-    print("url =", request.url, flush=True)
-    print("headers =", dict(request.headers), flush=True)
-    body = await request.json()
-    print("body =", body, flush=True)
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400,
-                            detail="Invalid JSON body",
-                            )
+async def chat_completions(body:ChatCompletionRequest):
+    """OpenAI-compatible Chat Completions.
 
-    try:
-        req = ChatCompletionRequest.model_validate(body)
-    except Exception as e:
-        raise HTTPException(status_code=400,
-                            detail=f"Invalid request: {e}",
-                            )
+    - Default stream via SSE if body.stream=true, else JSON.
+    - Server executes tools internally via registered engine (simple/react).
+    """
+    provider_model, prefix = _parse_model_to_engine(body.model)
+    engine = _create_engine(prefix, provider_model)
 
-    request_id = request.headers.get("x-request-id", "")
-    # Prefer Authorization: Bearer <token> for API key; fallback to .env loaded above
-    def _extract_bearer_token(req:Request) -> Optional[str]:
-        auth = req.headers.get("authorization") or req.headers.get("Authorization")
-        if not auth:
-            return None
-        parts = auth.split()
-        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1]:
-            return parts[1]
-        # If header provided without Bearer scheme, accept raw token
-        if len(parts) == 1 and parts[0] and parts[0].lower() != "bearer":
-            return parts[0]
-        return None
-
-    api_key = _extract_bearer_token(request)
-    deadline_s = min(settings.REQUEST_TIMEOUT, 60)
-
-    if req.stream:
-        return await stream_completion(req,
-                                       request_id,
-                                       deadline_s,
-                                       api_key,
-                                       )
+    if body.stream:
+        return StreamingResponse(_stream_engine(body, engine),
+                                 media_type="text/event-stream",
+                                 )
     else:
-        resp = await run_completion(req,
-                                    request_id,
-                                    deadline_s,
-                                    api_key,
-                                    )
-        return JSONResponse(resp.model_dump())
+        result = await _run_engine(body, engine)
+        resp = ChatCompletionResponse.from_engine_result(body, result)
+        return JSONResponse(content=resp.model_dump())
+
+
+if __name__ == "__main__":
+    import os
+    import uvicorn
+
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", "58000"))
+    uvicorn.run(app, host=host, port=port)

@@ -8,6 +8,44 @@
 
 Review code with strict technical standards and direct bluntness. Key behaviors:
 
+### General Standard
+
+縮排與註解/型別註記
+    - 絕對禁止改動縮排。
+    - 絕對禁止改動 annotation spacing（型別註記、泛型、預設值等的空格風格）；沿用既有寫法，例如 param:str, x:Dict[str,Any], 預設值 p:Type=default，泛型逗號後不加空格。
+    - 有關縮排與註解/型別註記的方式，可以參考 src/graphs/simple.py
+
+防禦式程式與型別
+    - 不要做相容性層、getattr/hasattr、過度分支或吞例外的防禦式程式。
+    - 型別固定就固定，該呼叫就直接呼叫；錯誤讓它拋出，你另行處理。
+
+架構/抽象程度
+    - 這是單人專案，不要過度設計。
+    - 需要抽象時，以最小可用為原則（如 Engine registry），避免重複貼相同流程。
+
+測試風格
+    - 不要 mock；直接用實際 API。
+    - 透過 dotenv 載入環境變數，依 os.getenv("OPENAI_API_KEY") 決定是否執行。
+    - 使用 pytest.mark.skipif(SKIP_TESTS_USE_EXTERNAL_API_TESTS, ...) 控制跳過。
+    - 測試類別命名與檔案路徑按你指定（如 tests/tests_graphs/test_react.py、class TestReActEngine）。
+
+Notebook 風格
+    - 僅用最小說明；不美化輸出。
+    - 直接 print 原始物件/事件；加入可檢查中間過程的「Step-by-step」段落即可。
+
+模組與檔案佈局
+    - 在 app.py 內以明確分隔線標出區段（如 ============================== Engine Register ==============================），集中引擎註冊。
+
+模型前綴與解析
+    - 模型使用前綴（如 simple-、react-）；解析函式應支援註冊表中的前綴，不寫死字串。
+    - ENGINE_REGISTRY 作為單一註冊來源，新增引擎只在此加一行。
+
+對話歷史處理
+    - 引擎要吃完整多輪對話（非只有最後一句）；固定傳入結構（以你指定的資料模型）。
+
+共用資料模型
+    - 避免重複轉換邏輯；把 payload 形狀抽成單一資料模型（Pydantic BaseModel），在引擎內直接呼叫轉換方法（而非每處複製一份字串組裝）。
+
 ### Technical Standards
 
 - Binary compatibility is untouchable. Breaking it is unacceptable.

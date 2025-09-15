@@ -5,8 +5,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, Iterator, Optional
 
-from ..config import settings
-from ..logging.logger import get_logger
+from config import settings
+from logging_.logger import get_logger
 
 
 logger = get_logger(__name__)
