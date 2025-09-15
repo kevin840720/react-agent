@@ -365,17 +365,6 @@ async def _stream_engine(req:ChatCompletionRequest, engine:any) -> AsyncGenerato
         if ev["type"] == "delta":
             chunk = ChatCompletionChunk.from_engine_chunk(req, {"delta_content": ev["text"]})
             yield f"data: {chunk.model_dump_json()}\n\n".encode()
-        elif ev["type"] == "tool_start":
-            tool_delta = {
-                "tool_calls": [
-                    {
-                        "id": ev["id"],
-                        "function": {"name": ev["name"], "arguments": ev.get("arguments_json", "{}")},
-                    }
-                ]
-            }
-            chunk = ChatCompletionChunk.from_engine_chunk(req, tool_delta)
-            yield f"data: {chunk.model_dump_json()}\n\n".encode()
         elif ev["type"] == "finish":
             chunk = ChatCompletionChunk.from_engine_chunk(req, {"finish_reason": "stop"})
             yield f"data: {chunk.model_dump_json()}\n\n".encode()
