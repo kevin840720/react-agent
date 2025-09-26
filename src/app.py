@@ -84,7 +84,7 @@ _SESSIONS: Dict[str, List[Dict[str, Any]]] = {}
 # 將可用引擎以 prefix 註冊，新增引擎時在此加入一行即可。
 from graphs.simple import SimpleEngine
 from graphs.react import ReActEngine
-from graphs.types import ChatPayload, Message
+from graphs.types import ChatPayload, Message, EngineProtocol
 
 ENGINE_REGISTRY:Dict[str,Any] = {
     "simple": SimpleEngine,
@@ -119,7 +119,7 @@ def _create_engine(engine_prefix:str, provider_model:str):
 
 
 async def _run_engine(req:ChatCompletionRequest,
-                      engine:any,
+                      engine:EngineProtocol,
                       ) -> Dict[str,Any]:
     if req.session_id:
         hist = _SESSIONS.setdefault(req.session_id, [])
@@ -147,7 +147,7 @@ async def _run_engine(req:ChatCompletionRequest,
     }
 
 
-async def _stream_engine(req:ChatCompletionRequest, engine:any) -> AsyncGenerator[bytes,None]:
+async def _stream_engine(req:ChatCompletionRequest, engine:EngineProtocol) -> AsyncGenerator[bytes,None]:
     if req.session_id:
         hist = _SESSIONS.setdefault(req.session_id, [])
         hist.extend([m.model_dump() for m in req.messages])
